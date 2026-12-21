@@ -37,6 +37,27 @@ const ALLTICK_TOKEN =
   process.env.VITE_ALLTICK_TOKEN ||
   '';
 
+export type DemoSchedulerTask = 'daily-analysis' | 'hourly-settlement' | 'eod-close';
+
+/**
+ * The current daily generator uses deterministic demo direction/confidence,
+ * not a validated technical-analysis strategy. Automatic settlement also
+ * relies on feeds without a verified per-quote freshness contract.
+ *
+ * Keep these jobs disabled unless explicitly enabled for non-production demos.
+ */
+export function isDemoSchedulerTaskEnabled(task: DemoSchedulerTask): boolean {
+  if (process.env.NODE_ENV === 'production') return false;
+
+  const flagByTask: Record<DemoSchedulerTask, string> = {
+    'daily-analysis': 'ENABLE_DEMO_SIGNAL_GENERATION',
+    'hourly-settlement': 'ENABLE_DEMO_SIGNAL_SETTLEMENT',
+    'eod-close': 'ENABLE_DEMO_SIGNAL_EOD_CLOSE',
+  };
+
+  return process.env[flagByTask[task]] === 'true';
+}
+
 export const supabase: SupabaseClient = createClient(SUPABASE_URL, SUPABASE_KEY, {
   auth: {
     persistSession: false,
@@ -161,10 +182,8 @@ export async function fetchServerLiveRates(): Promise<Record<string, number>> {
     } catch {}
   }
 
-  // Silver and WTI Oil approximations if missing
-  if (!rates['XAG/USD']) rates['XAG/USD'] = 49.25;
-  if (!rates['WTI']) rates['WTI'] = 72.85;
-
+  // Never fabricate prices for assets without a real provider response.
+  // Missing symbols remain absent so callers can skip them safely.
   return rates;
 }
 
@@ -172,6 +191,14 @@ export async function fetchServerLiveRates(): Promise<Record<string, number>> {
 // FUNCTION 1: runDailyAnalysis()
 // ─────────────────────────────────────────────────────────────────────────────
 export async function runDailyAnalysis(): Promise<void> {
+  if (!isDemoSchedulerTaskEnabled('daily-analysis')) {
+    console.warn(
+      '[Safety] Daily signal generation is disabled. The current deterministic demo generator ' +
+      'is not a validated technical-analysis strategy. No signals were published.'
+    );
+    return;
+  }
+
   const { dateStr } = getCairoDateTime();
   console.log('=====================================================');
   console.log(`🚀 [ServerScheduler] Starting Daily Market Analysis (${dateStr} Cairo)`);
@@ -185,7 +212,13 @@ export async function runDailyAnalysis(): Promise<void> {
 
   for (const symbol of APPROVED_10_ASSETS) {
     try {
-      const currentPrice = liveRates[symbol] || (symbol === 'XAU/USD' ? 4180 : symbol === 'EUR/USD' ? 1.12 : 100);
+      const currentPrice = liveRates[symbol];
+      if (!Number.isFinite(currentPrice) || currentPrice <= 0) {
+        console.warn(`[Analysis] No provider price for ${symbol}; skipping instead of using an estimate.`);
+        skippedCount++;
+        continue;
+      }
+
       const isGold = symbol === 'XAU/USD';
       const isJpy = symbol.includes('JPY');
       const pipSize = getPipSize(symbol);
@@ -235,7 +268,7 @@ export async function runDailyAnalysis(): Promise<void> {
 
       const confidence = Math.floor(75 + (symbol.charCodeAt(0) % 18)); // 75% to 92%
       const reasons = [
-        `تحليل فني صباحي لجلسة القاهرة: توافق متوسطات EMA 20/50 مع مؤشر RSI (${direction === 'LONG' ? '58' : '44'}) واختراق خط الزخم المحوري.`,
+        `إشارة تجريبية فقط: اتجاه افتراضي ثابت لهذا الأصل. لا تمثل تحليلاً فنياً مؤكداً أو توصية تداول.`,
       ];
 
       const sigEntity: Signal = {
@@ -253,7 +286,7 @@ export async function runDailyAnalysis(): Promise<void> {
         confidence,
         timeframe: 'H1' as Timeframe,
         reasoningAr: reasons[0],
-        reasoningEn: `Technical setup: EMA 20/50 alignment and RSI momentum confirmation for ${symbol}.`,
+        reasoningEn: `Demo-only fixed direction for ${symbol}; no validated technical analysis was performed.`,
         indicators: {} as any,
         candles: [],
         timestamp: new Date().toISOString(),
@@ -267,10 +300,10 @@ export async function runDailyAnalysis(): Promise<void> {
         highSinceEntry: entry,
         lowSinceEntry: entry,
         isTopOpportunity: confidence >= 85,
-        isLiveFeed: true,
+        isLiveFeed: false,
         isLocked: true,
         reasons,
-        dataQuality: 'live',
+        dataQuality: 'incomplete',
       };
 
       // 3. Strict Production Guard Check
@@ -319,11 +352,6 @@ export async function runHourlySettlement(): Promise<{
   lostCount: number;
   errors: string[];
 }> {
-  const { dateStr } = getCairoDateTime();
-  console.log('=====================================================');
-  console.log(`⚡ [ServerScheduler] Starting Hourly Settlement (${dateStr} Cairo)`);
-  console.log('=====================================================');
-
   const report = {
     processedCount: 0,
     activatedCount: 0,
@@ -331,6 +359,19 @@ export async function runHourlySettlement(): Promise<{
     lostCount: 0,
     errors: [] as string[],
   };
+
+  if (!isDemoSchedulerTaskEnabled('hourly-settlement')) {
+    console.warn(
+      '[Safety] Automated settlement is disabled. Provider quote freshness is not verified; ' +
+      'no signal statuses were changed.'
+    );
+    return report;
+  }
+
+  const { dateStr } = getCairoDateTime();
+  console.log('=====================================================');
+  console.log(`⚡ [ServerScheduler] Starting Hourly Settlement (${dateStr} Cairo)`);
+  console.log('=====================================================');
 
   try {
     // 1. Fetch all pending and active signals
@@ -472,6 +513,11 @@ export async function runHourlySettlement(): Promise<{
 // FUNCTION 3: runEodClose()
 // ─────────────────────────────────────────────────────────────────────────────
 export async function runEodClose(): Promise<{ closedCount: number }> {
+  if (!isDemoSchedulerTaskEnabled('eod-close')) {
+    console.warn('[Safety] Automated EOD signal closure is disabled; no pending signals were changed.');
+    return { closedCount: 0 };
+  }
+
   const { dateStr } = getCairoDateTime();
   console.log('=====================================================');
   console.log(`🌙 [ServerScheduler] Starting EOD Close at 23:00 Cairo (${dateStr})`);
